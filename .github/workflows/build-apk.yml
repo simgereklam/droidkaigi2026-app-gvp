@@ -1,4 +1,4 @@
-name: Original GVP APK
+name: GVP Gemma Q4 APK
 
 on:
   push:
@@ -26,11 +26,21 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)
           "$SDKMANAGER" 'platforms;android-35' 'build-tools;35.0.0'
 
-      - name: Build original GVP
+      - name: Embed Gemma Q4
+        run: |
+          mkdir -p app/src/main/assets
+          MODEL=Gemma3-1B-IT_multi-prefill-seq_q4_ekv2048.task
+          BASE=https://github.com/simgereklam/droidkaigi2026-app-gvp/releases/download/gemma-q4
+          curl -fL --retry 3 "$BASE/$MODEL" -o "app/src/main/assets/$MODEL"
+          echo "ddfaf1210d8b4d1b812b5fadb6652999e852c8be6dd9abe353b9213a25262c10  app/src/main/assets/$MODEL" | sha256sum -c -
+          curl -fL "$BASE/NOTICE_GEMMA.txt" -o app/src/main/assets/NOTICE_GEMMA.txt
+          curl -fL https://gemma.ai/resources/terms.md.txt -o app/src/main/assets/GEMMA_LICENSE.txt
+
+      - name: Build APK
         run: chmod +x gradlew && ./gradlew :app:assembleDebug --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GVP-Original-APK
+          name: GVP-Gemma-Q4-APK
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
