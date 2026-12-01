@@ -2,76 +2,87 @@ package com.m15.gvp.llm
 
 import android.content.Context
 import android.util.Log
-import com.google.common.util.concurrent.ListenableFuture
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
 import com.google.mediapipe.tasks.genai.llminference.ProgressListener
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import com.m15.gvp.util.LlmStop
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Primary on-device LLM: runs a LiteRT `.task` model via MediaPipe LLM Inference (the same runtime
- * as Google's AI Edge Gallery). Streams generated text as [LlmClient.Event.TextDelta]s and a final
- * [LlmClient.Event.TextCompleted], matching the stub/AICore contract so the ViewModel is unchanged.
- *
- * The model file must already be present (see [GvpLlmModel] / [ModelDownloader]); [initialize] loads
- * it into the inference engine. A fresh [LlmInferenceSession] is created per request because the full
- * conversation history is encoded into each prompt by [PromptBuilder] (stateless, like the others).
- */
 class MediaPipeLlmEngine(context: Context) : LlmClient {
 
     private val TAG = "GVP.LLM"
     private val appContext = context.applicationContext
+    private val generationMutex = Mutex()
+    private val requestId = AtomicLong(0)
 
+    @Volatile
     private var llmInference: LlmInference? = null
-    private val cancelled = AtomicBoolean(false)
 
-    /** The model currently loaded (or last asked to load). Drives sampling/backend/max-tokens. */
-    @Volatile private var spec: LlmModelSpec = GvpLlmModel.DEFAULT
+    @Volatile
+    private var spec: LlmModelSpec = GvpLlmModel.DEFAULT
 
-    @Volatile private var currentSession: LlmInferenceSession? = null
-    @Volatile private var currentFuture: ListenableFuture<String>? = null
-
-    /** Human-readable status/error from the last [initialize] (for the Setup debug line). */
-    @Volatile var detail: String? = null
+    @Volatile
+    var detail: String? = null
         private set
 
-    fun isModelDownloaded(model: LlmModelSpec): Boolean = model.isDownloaded(appContext)
+    fun isModelDownloaded(model: LlmModelSpec): Boolean =
+        model.isDownloaded(appContext)
 
-    /** Load the given downloaded model into the inference engine. @return true on success. */
     fun initialize(model: LlmModelSpec): Boolean {
-        spec = model
-        val modelFile = model.resolve(appContext)
-        if (modelFile == null) {
-            detail = "${model.displayName} not downloaded"
+        if (!generationMutex.tryLock()) {
+            detail = "Previous generation is finishing"
             return false
         }
-        return try {
-            // Reloading a different model: tear down the previous engine first.
-            runCatching { llmInference?.close() }
+
+        try {
+            val modelFile = model.resolve(appContext)
+
+            if (modelFile == null) {
+                detail = "${model.displayName} not downloaded"
+                return false
+            }
+
+            llmInference?.close()
             llmInference = null
+            spec = model
+
             val options = LlmInference.LlmInferenceOptions.builder()
                 .setModelPath(modelFile.absolutePath)
                 .setMaxTokens(model.maxTokens)
                 .setPreferredBackend(model.backend)
                 .build()
-            llmInference = LlmInference.createFromOptions(appContext, options)
-            Log.i(TAG, "MediaPipe LLM ready (${model.displayName}, ${model.backend})")
+
+            llmInference = LlmInference.createFromOptions(
+                appContext,
+                options
+            )
+
             detail = "MediaPipe: ${model.displayName} (${model.backend})"
-            true
+
+            Log.i(TAG, "MediaPipe ready: ${model.displayName}")
+            return true
+
         } catch (t: Throwable) {
-            Log.e(TAG, "MediaPipe init failed", t)
-            detail = "MediaPipe load failed — ${(t.message ?: t.javaClass.simpleName).take(120)}"
-            false
+            Log.e(TAG, "MediaPipe initialization failed", t)
+            detail = "MediaPipe load failed: ${t.message}"
+            return false
+        } finally {
+            generationMutex.unlock()
         }
     }
 
-    private fun newSessionOptions(): LlmInferenceSession.LlmInferenceSessionOptions =
+    private fun newSessionOptions():
+        LlmInferenceSession.LlmInferenceSessionOptions =
         LlmInferenceSession.LlmInferenceSessionOptions.builder()
             .setTemperature(spec.temperature)
             .setTopK(spec.topK)
@@ -82,133 +93,199 @@ class MediaPipeLlmEngine(context: Context) : LlmClient {
         text: String,
         history: List<Pair<String, String>>,
         systemMessage: String
-    ): Flow<LlmClient.Event> = callbackFlow {
-        val inference = llmInference
-        if (inference == null) {
-            trySend(LlmClient.Event.Error(IllegalStateException("MediaPipe model not initialized")))
-            close()
-            return@callbackFlow
-        }
-        cancelled.set(false)
+    ): Flow<LlmClient.Event> = channelFlow {
 
-        val prompt = PromptBuilder.build(text, history, systemMessage, spec.template)
-        Log.d(TAG, "MediaPipe ⇢ ${text.take(80)} (${history.size} history msgs, ${prompt.length} chars)")
+        val myRequest = requestId.incrementAndGet()
 
-        val session = try {
-            LlmInferenceSession.createFromOptions(inference, newSessionOptions())
-        } catch (t: Throwable) {
-            Log.e(TAG, "session create failed", t)
-            trySend(LlmClient.Event.Error(t))
-            close()
-            return@callbackFlow
-        }
-        currentSession = session
+        generationMutex.withLock {
 
-        val sb = StringBuilder()
-        // Chars of *cleaned* text already emitted as deltas (clean coords, not raw-buffer coords):
-        // cleaning strips a leading echoed label, so raw and clean indices differ.
-        val emitted = AtomicInteger(0)
-        // Completion can be signalled by either the progress callback (done=true) or the future
-        // resolving — whichever wins. Guard so TextCompleted is sent exactly once and the channel
-        // isn't closed out from under a pending send (that race dropped the completion → no TTS).
-        val finished = AtomicBoolean(false)
-        fun finish(fullText: String) {
-            if (finished.compareAndSet(false, true)) {
-                val clean = LlmStop.clean(fullText).text
-                // Flush the tail pump() held back as a possible split marker/label. TTS is driven
-                // only by deltas + flush(), and completion can arrive via the future without a final
-                // pump(), so without this the last words never reach TTS (text window still shows them).
-                val start = emitted.get()
-                if (clean.length > start) {
-                    trySend(LlmClient.Event.TextDelta(clean.substring(start)))
-                    emitted.set(clean.length)
+            if (requestId.get() != myRequest) {
+                return@withLock
+            }
+
+            val inference = llmInference
+
+            if (inference == null) {
+                trySend(
+                    LlmClient.Event.Error(
+                        IllegalStateException(
+                            "MediaPipe model not initialized"
+                        )
+                    )
+                )
+                return@withLock
+            }
+
+            val completion = CompletableDeferred<Unit>()
+            val markerFound = AtomicBoolean(false)
+            val buffer = StringBuilder()
+
+            var emitted = 0
+            var session: LlmInferenceSession? = null
+            var generationStarted = false
+
+            fun emitText(finalChunk: Boolean) {
+                synchronized(buffer) {
+                    if (requestId.get() != myRequest) return
+
+                    val cleaned = LlmStop.clean(buffer.toString())
+                    val cleanText = cleaned.text
+
+                    if (cleaned.markerHit) {
+                        markerFound.set(true)
+                    }
+
+                    val safeEnd = if (
+                        finalChunk || markerFound.get()
+                    ) {
+                        cleanText.length
+                    } else {
+                        (cleanText.length - LlmStop.MAX_MARKER_LEN)
+                            .coerceAtLeast(emitted)
+                    }
+
+                    if (
+                        safeEnd > emitted &&
+                        safeEnd <= cleanText.length
+                    ) {
+                        trySend(
+                            LlmClient.Event.TextDelta(
+                                cleanText.substring(emitted, safeEnd)
+                            )
+                        )
+                        emitted = safeEnd
+                    }
                 }
-                val completed = clean.trim()
-                Log.i(TAG, "MediaPipe completed → ${completed.take(80)}")
-                trySend(LlmClient.Event.TextCompleted(completed))
-                close()
             }
-        }
 
-        // Emit only newly-arrived clean text. Holds back a short tail that might still complete into a
-        // turn marker or leading label (either can straddle two deltas), and stops at the first real
-        // marker so the hallucinated next turn never reaches TTS/UI. @return true once a marker hit.
-        fun pump(done: Boolean): Boolean = synchronized(sb) {
-            val cleaned = LlmStop.clean(sb.toString())
-            val text = cleaned.text
-            val safeEnd = when {
-                cleaned.markerHit -> text.length
-                done -> text.length
-                else -> (text.length - LlmStop.MAX_MARKER_LEN).coerceAtLeast(emitted.get())
-            }
-            if (safeEnd > emitted.get()) {
-                trySend(LlmClient.Event.TextDelta(text.substring(emitted.get(), safeEnd)))
-                emitted.set(safeEnd)
-            }
-            cleaned.markerHit
-        }
-
-        val listener = ProgressListener<String> { partial, done ->
-            if (cancelled.get()) return@ProgressListener
-            if (!partial.isNullOrEmpty()) synchronized(sb) { sb.append(partial) }
-            val hitMarker = pump(done)
-            if (hitMarker) {
-                // Halt the run so we stop burning compute on the hallucinated continuation.
-                runCatching { currentFuture?.cancel(true) }
-                finish(sb.toString())
-            } else if (done) {
-                finish(sb.toString())
-            }
-        }
-
-        val future = try {
-            session.addQueryChunk(prompt)
-            session.generateResponseAsync(listener)
-        } catch (t: Throwable) {
-            Log.e(TAG, "generate failed", t)
-            trySend(LlmClient.Event.Error(t))
-            close()
-            return@callbackFlow
-        }
-        currentFuture = future
-
-        // The future resolves with the full text. Complete from here if the progress callback didn't
-        // already, and surface any generation error.
-        future.addListener({
             try {
-                val full = future.get()
-                if (cancelled.get()) close() else finish(full)
-            } catch (t: Throwable) {
-                // A marker-stop cancels the future on purpose; don't surface that as an error.
-                if (!cancelled.get() && !finished.get()) {
-                    Log.e(TAG, "generation error", t)
-                    trySend(LlmClient.Event.Error(t.cause ?: t))
-                }
-                close()
-            }
-        }, Executor { it.run() })
+                val prompt = PromptBuilder.build(
+                    text,
+                    history,
+                    systemMessage,
+                    spec.template
+                )
 
-        awaitClose {
-            runCatching { session.close() }
-            if (currentSession === session) currentSession = null
-            if (currentFuture === future) currentFuture = null
+                val activeSession = withContext(Dispatchers.Default) {
+                    LlmInferenceSession.createFromOptions(
+                        inference,
+                        newSessionOptions()
+                    )
+                }
+
+                session = activeSession
+
+                val listener = ProgressListener<String> { partial, done ->
+
+                    synchronized(buffer) {
+                        if (
+                            !partial.isNullOrEmpty() &&
+                            !markerFound.get() &&
+                            requestId.get() == myRequest
+                        ) {
+                            buffer.append(partial)
+                        }
+                    }
+
+                    emitText(done)
+
+                    // Do not cancel or close the native session here.
+                    // Wait for the generation future to finish.
+                }
+
+                activeSession.addQueryChunk(prompt)
+
+                val future =
+                    activeSession.generateResponseAsync(listener)
+
+                generationStarted = true
+
+                future.addListener({
+                    try {
+                        val full = future.get()
+
+                        if (requestId.get() == myRequest) {
+                            synchronized(buffer) {
+                                if (
+                                    !markerFound.get() &&
+                                    full.isNotEmpty()
+                                ) {
+                                    buffer.clear()
+                                    buffer.append(full)
+                                }
+                            }
+                        }
+
+                        completion.complete(Unit)
+
+                    } catch (t: Throwable) {
+                        completion.completeExceptionally(
+                            t.cause ?: t
+                        )
+                    }
+                }, Executor { it.run() })
+
+                completion.await()
+
+                if (requestId.get() == myRequest) {
+                    emitText(true)
+
+                    val finalText = synchronized(buffer) {
+                        LlmStop.clean(buffer.toString()).text.trim()
+                    }
+
+                    trySend(
+                        LlmClient.Event.TextCompleted(finalText)
+                    )
+                }
+
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+
+            } catch (t: Throwable) {
+                Log.e(TAG, "Generation failed", t)
+
+                if (requestId.get() == myRequest) {
+                    trySend(LlmClient.Event.Error(t))
+                }
+
+            } finally {
+                withContext(NonCancellable + Dispatchers.Default) {
+
+                    // Keep the mutex locked until native inference ends.
+                    if (generationStarted) {
+                        runCatching { completion.await() }
+                    }
+
+                    runCatching { session?.close() }
+                        .onFailure {
+                            Log.e(TAG, "Session close failed", it)
+                        }
+
+                    Log.i(TAG, "Previous session released")
+                }
+            }
         }
     }
 
     override fun cancelResponse() {
-        // Barge-in: stop emitting and tear down the in-flight session so the next turn starts clean.
-        cancelled.set(true)
-        runCatching { currentFuture?.cancel(true) }
-        runCatching { currentSession?.close() }
-        currentSession = null
-        currentFuture = null
+        // Stop delivering the old response immediately.
+        // Do not forcibly close a running native session.
+        requestId.incrementAndGet()
+
+        Log.i(TAG, "Response interrupted")
     }
 
     override fun close() {
-        runCatching { currentSession?.close() }
-        runCatching { llmInference?.close() }
-        currentSession = null
-        currentFuture = null
-        llmInference = null
+        requestId.incrementAndGet()
+
+        if (generationMutex.tryLock()) {
+            try {
+                runCatching { llmInference?.close() }
+                llmInference = null
+            } finally {
+                generationMutex.unlock()
+            }
+        }
     }
 }
